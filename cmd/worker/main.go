@@ -228,6 +228,30 @@ func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, resumeCli
 		_ = d.Ack(false)
 		slog.Info("resume optimization completed", "job_id", cmd.JobID)
 
+		// Publish email event for resume optimization
+		eventsExchange := "cp.events"
+		if err := ch.ExchangeDeclare(eventsExchange, "topic", true, false, false, false, nil); err != nil {
+			slog.Warn("failed to declare events exchange", "error", err)
+		} else {
+			resumeName := "Resume"
+			if name, ok := payloadMap["resume"].(map[string]interface{})["name"].(string); ok {
+				resumeName = name
+			}
+			emailEvent := map[string]interface{}{
+				"user_id":             cmd.UserID,
+				"job_id":              cmd.JobID,
+				"resume_name":         resumeName,
+				"improvements_summary": "Your resume has been optimized for the position.",
+			}
+			eventBody, _ := json.Marshal(emailEvent)
+			_ = ch.PublishWithContext(ctx, eventsExchange, "event.resume.optimized", false, false, amqp.Publishing{
+				ContentType:  "application/json",
+				Body:         eventBody,
+				DeliveryMode: amqp.Persistent,
+			})
+			slog.Info("published resume optimized event", "user_id", cmd.UserID, "job_id", cmd.JobID)
+		}
+
 	default:
 		slog.Error("unknown job type", "job_id", cmd.JobID, "type", cmd.Type)
 		errMsg := fmt.Sprintf("unknown job type: %s", cmd.Type)
