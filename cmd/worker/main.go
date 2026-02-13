@@ -91,8 +91,8 @@ func main() {
 		slog.Error("declare queue failed", "error", err)
 		os.Exit(1)
 	}
-	// Bind to both resume-gen and resume-optimize routing keys
-	for _, jobType := range []string{"resume-gen", "resume-optimize"} {
+	// Bind to resume-gen, resume-optimize, and resume-preview routing keys
+	for _, jobType := range []string{"resume-gen", "resume-optimize", "resume-preview"} {
 		if err := ch.QueueBind(q.Name, "job."+jobType, "cp.jobs", false, nil); err != nil {
 			slog.Error("bind queue failed", "error", err, "job_type", jobType)
 			os.Exit(1)
@@ -251,6 +251,58 @@ func handleJob(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, resumeCli
 			})
 			slog.Info("published resume optimized event", "user_id", cmd.UserID, "job_id", cmd.JobID)
 		}
+
+	case "resume-preview":
+		// Parse payload to extract resume data and template_id
+		var payloadMap map[string]interface{}
+		if err := json.Unmarshal(cmd.Payload, &payloadMap); err != nil {
+			slog.Error("unmarshal payload failed", "job_id", cmd.JobID, "error", err)
+			errMsg := fmt.Sprintf("invalid payload: %v", err)
+			publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+			_ = d.Ack(false)
+			return
+		}
+
+		resumeData, _ := json.Marshal(payloadMap["resume"])
+		templateID, _ := payloadMap["template_id"].(string)
+
+		// Generate preview PDF (quick, no zip, no cover letter)
+		pdfData, err := resumeClient.GeneratePreview(ctx, resumeData, templateID)
+		if err != nil {
+			slog.Error("preview generation failed", "job_id", cmd.JobID, "error", err)
+			errMsg := err.Error()
+			publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+			_ = d.Ack(false)
+			return
+		}
+
+		// Save PDF to temp file
+		tmpFile, err := resume.SavePDFToTemp(pdfData)
+		if err != nil {
+			slog.Error("save pdf to temp failed", "job_id", cmd.JobID, "error", err)
+			errMsg := fmt.Sprintf("save pdf failed: %v", err)
+			publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+			_ = d.Ack(false)
+			return
+		}
+		defer os.Remove(tmpFile)
+
+		// Upload to blob storage with short TTL (24h) - use preview prefix
+		previewJobID := fmt.Sprintf("preview-%s", cmd.JobID)
+		downloadURL, err := blobClient.Upload(ctx, previewJobID, tmpFile)
+		if err != nil {
+			slog.Error("upload preview failed", "job_id", cmd.JobID, "error", err)
+			errMsg := fmt.Sprintf("upload failed: %v", err)
+			publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "FAILED", nil, &errMsg)
+			_ = d.Ack(false)
+			return
+		}
+
+		// Publish success result with preview URL
+		resultJSON, _ = json.Marshal(map[string]string{"preview_url": downloadURL, "filename": "resume-preview.pdf"})
+		publishResult(ch, resultsExchange, cmd.JobID, cmd.Type, cmd.CorrelationID, "COMPLETED", resultJSON, nil)
+		_ = d.Ack(false)
+		slog.Info("preview job completed", "job_id", cmd.JobID, "preview_url", downloadURL)
 
 	default:
 		slog.Error("unknown job type", "job_id", cmd.JobID, "type", cmd.Type)

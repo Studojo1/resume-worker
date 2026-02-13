@@ -105,6 +105,50 @@ func (c *Client) OptimizeResume(ctx context.Context, resumeJSON []byte, jobTitle
 	return optimized, nil
 }
 
+// GeneratePreview generates a quick PDF preview from resume JSON.
+func (c *Client) GeneratePreview(ctx context.Context, resumeJSON []byte, templateID string) ([]byte, error) {
+	var resumeData map[string]interface{}
+	if err := json.Unmarshal(resumeJSON, &resumeData); err != nil {
+		return nil, fmt.Errorf("unmarshal resume: %w", err)
+	}
+
+	payload := map[string]interface{}{
+		"resume": resumeData,
+	}
+	if templateID != "" {
+		payload["template_id"] = templateID
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/preview", bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("resume service returned %d: %s", resp.StatusCode, string(body))
+	}
+
+	pdf, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	return pdf, nil
+}
+
 // GeneratePackage generates a zip file with Resume, Cover Letter, and CV.
 func (c *Client) GeneratePackage(ctx context.Context, resumeJSON []byte, jobTitle, company, jobDescription string) ([]byte, error) {
 	var resumeData map[string]interface{}
